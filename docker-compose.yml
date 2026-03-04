@@ -1,0 +1,141 @@
+version: '3.8'
+
+services:
+  # Oracle Database 23c
+  oracle:
+    image: container-registry.oracle.com/database/free:latest
+    container_name: ai-integration-oracle
+    environment:
+      - ORACLE_PWD=YourStrongPassword123
+      - ORACLE_CHARACTERSET=AL32UTF8
+    ports:
+      - "1521:1521"
+      - "5500:5500"
+    volumes:
+      - oracle-data:/opt/oracle/oradata
+      - ./database:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD", "sqlplus", "-L", "sys/YourStrongPassword123@//localhost:1521/FREEPDB1 as sysdba", "@/dev/null"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Redis for Celery broker
+  redis:
+    image: redis:7-alpine
+    container_name: ai-integration-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Backend API
+  backend:
+    build: ./backend
+    container_name: ai-integration-backend
+    environment:
+      - ORACLE_USER=system
+      - ORACLE_PASSWORD=YourStrongPassword123
+      - ORACLE_DSN=oracle:1521/FREEPDB1
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=${SECRET_KEY:-your-secret-key-change-in-production}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-your-encryption-key-32-bytes-long}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+      - upload-data:/tmp/uploads
+    depends_on:
+      oracle:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # Celery Worker
+  celery-worker:
+    build: ./backend
+    container_name: ai-integration-worker
+    environment:
+      - ORACLE_USER=system
+      - ORACLE_PASSWORD=YourStrongPassword123
+      - ORACLE_DSN=oracle:1521/FREEPDB1
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=${SECRET_KEY:-your-secret-key-change-in-production}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-your-encryption-key-32-bytes-long}
+    volumes:
+      - ./backend:/app
+      - upload-data:/tmp/uploads
+    depends_on:
+      oracle:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=4
+
+  # Celery Beat (Scheduler)
+  celery-beat:
+    build: ./backend
+    container_name: ai-integration-beat
+    environment:
+      - ORACLE_USER=system
+      - ORACLE_PASSWORD=YourStrongPassword123
+      - ORACLE_DSN=oracle:1521/FREEPDB1
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - SECRET_KEY=${SECRET_KEY:-your-secret-key-change-in-production}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-your-encryption-key-32-bytes-long}
+    volumes:
+      - ./backend:/app
+    depends_on:
+      - redis
+      - celery-worker
+    command: celery -A app.workers.celery_app beat --loglevel=info
+
+  # Flower (Celery monitoring)
+  flower:
+    build: ./backend
+    container_name: ai-integration-flower
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+      - celery-worker
+    command: celery -A app.workers.celery_app flower --port=5555
+
+  # Frontend
+  frontend:
+    build: ./frontend
+    container_name: ai-integration-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    environment:
+      - VITE_API_BASE_URL=/api/v1
+
+volumes:
+  oracle-data:
+  redis-data:
+  upload-data:
+
+networks:
+  default:
+    name: ai-integration-network
